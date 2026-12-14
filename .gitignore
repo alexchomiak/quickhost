@@ -1,0 +1,9 @@
+.env
+/data/
+/build/
+node_modules/
+/apps/dashboard/dist/
+/packages/cli/dist/
+/examples/backend-build/dist/
+*.tgz
+.DS_Store

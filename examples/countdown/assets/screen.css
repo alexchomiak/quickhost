@@ -1,0 +1,9 @@
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: radial-gradient(ellipse at top,#37366e,#17172b 68%); color: #f8f5ff; font: 16px system-ui; }
+main { width: min(100%, 710px); padding: clamp(24px, 6vw, 60px); border: 1px solid #656199; border-radius: 26px; background: #22213d; }
+h1 { font-size: clamp(2.2rem, 7vw, 4.7rem); letter-spacing: -.06em; margin-block: 6px 22px; }
+p { color: #cabdfa; }
+.clock { display: grid; grid-template-columns: repeat(4,1fr); gap: 8px; }
+.clock div { display: grid; gap: 3px; padding: 12px 5px; border-radius: 8px; background: #39345a; text-align: center; }
+strong { font-size: clamp(1.1rem, 4vw, 2.5rem); font-variant-numeric: tabular-nums; }
+span { font-size: clamp(.65rem, 2vw, .85rem); }

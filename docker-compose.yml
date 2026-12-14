@@ -1,0 +1,31 @@
+services:
+  quickhost:
+    build: .
+    image: quickhost:local
+    init: true
+    restart: unless-stopped
+    environment:
+      QUICKHOST_BASE_DOMAIN: ${QUICKHOST_BASE_DOMAIN:-localhost}
+      QUICKHOST_SCHEME: ${QUICKHOST_SCHEME:-http}
+      QUICKHOST_PUBLIC_PORT: ${QUICKHOST_PUBLIC_PORT:-8080}
+      QUICKHOST_ADMIN_PASSWORD: ${QUICKHOST_ADMIN_PASSWORD:?Set QUICKHOST_ADMIN_PASSWORD in .env}
+      QUICKHOST_TRUSTED_PROXIES: ${QUICKHOST_TRUSTED_PROXIES:-}
+      QUICKHOST_CACHE_SIZE: ${QUICKHOST_CACHE_SIZE:-16}
+      QUICKHOST_CACHE_TTL: ${QUICKHOST_CACHE_TTL:-300}
+    ports:
+      - "${QUICKHOST_BIND_IP:-127.0.0.1}:${QUICKHOST_HOST_PORT:-8080}:8080"
+    volumes:
+      - quickhost-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    pids_limit: 96
+    mem_limit: 512m
+    stop_grace_period: 25s
+
+volumes:
+  quickhost-data:

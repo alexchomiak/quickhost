@@ -1,0 +1,14 @@
+{
+  "name": "@quickhost/cli",
+  "version": "0.1.0",
+  "description": "CLI for deploying applications to QuickHost",
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "bin": {"quickhost": "./dist/quickhost.mjs"},
+  "files": ["dist"],
+  "scripts": {
+    "build": "esbuild index.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=dist/quickhost.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {"yazl": "^3.3.1"}
+}
