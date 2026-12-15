@@ -22,6 +22,19 @@ curl http://localhost:8080/healthz
 
 Use the Docker port variables together when changing the public local port. Set `QUICKHOST_HOST_PORT` and `QUICKHOST_PUBLIC_PORT` to the same number.
 
+## Publish to Docker Hub
+
+Create a Docker Hub repository named `quickhost` under your Docker Hub username. Choose public or private visibility based on who should be able to pull the image. In your GitHub repository, open **Settings → Secrets and variables → Actions** and add these values before pushing the workflow to `main`. [GitHub Docker publishing guide](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images)
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Repository secret | `DOCKERHUB_USERNAME` | Your Docker Hub username |
+| Repository secret | `DOCKERHUB_TOKEN` | A Docker Hub personal access token with **Repo Read & Write** access |
+
+Create the token in Docker Home under **Account settings → Personal access tokens**. Keep the QuickHost administrator password in your Unraid or Compose runtime configuration. [Docker Hub token permissions](https://docs.docker.com/security/access-tokens/reference/)
+
+[Publish Docker image](.github/workflows/publish-docker.yml) builds the root Dockerfile for `linux/amd64` on pushes to `main`. You can also choose **Actions → Publish Docker image → Run workflow** on `main`. Each successful run updates `<username>/quickhost:latest` and publishes a tag of the form `<username>/quickhost:sha-<full-commit-sha>`. You can use either tag as the Unraid image. Private Docker Hub images require registry credentials on Unraid to pull.
+
 ## Run on Unraid
 
 1. Enable Docker on Unraid. Unraid supports running a custom image from its Docker UI. For Compose workflows, install a Compose plugin or use another Docker host with Docker Compose. [Unraid Docker overview](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/overview/)
