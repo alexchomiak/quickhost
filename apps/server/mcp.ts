@@ -10,7 +10,7 @@ import type {Access, McpOAuthOptions, McpScope} from './mcp-auth.ts';
 import type {Runtime} from './runtime.ts';
 import type {App, Store} from './store.ts';
 
-const MAX_FILE_BYTES = 64 * 1024;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const filesSchema = z.array(z.strictObject({
   path: z.string().min(1).max(512).describe('Relative path in the deployed application, such as index.html or assets/main.js.'),
   content: z.string().max(90000).describe('UTF-8 file text, or standard base64 when encoding is base64.'),
