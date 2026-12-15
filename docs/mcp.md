@@ -49,6 +49,43 @@ It should advertise `https://host.chom.es/mcp` as its resource, your realm URL u
 | `deploy_app` | `quickhost.deploy` | Creates a new deployment. Visibility defaults to private. |
 | `redeploy_app` | `quickhost.deploy` | Replaces an existing deployment while preserving access settings and its SQLite database |
 
-Deployment tools take complete output files with a root `index.html`. They accept text and standard padded base64, up to 32 files and 64 KiB decoded per call. Use the QuickHost CLI or dashboard for larger bundles. Use the dashboard for password sharing, deleting apps, managing tokens, and viewing logs.
+### Deployment files and ChatGPT attachments
+
+Both deployment tools take complete built output, including a root `index.html`. Each file supports inline UTF-8, padded Base64, or a `sourceUrl` that QuickHost downloads as-is. Use direct HTTP or HTTPS download links, including temporary signed URLs. The asset type comes from its deployment filename. Binaries such as PNG, JPEG, WebP, GIF, SVG, fonts, and videos keep their original bytes.
+
+```json
+{
+  "slug": "photo-page",
+  "files": [
+    {"path": "index.html", "content": "<img src='assets/photo.png' alt='Photo'>"},
+    {"path": "assets/photo.png", "sourceUrl": "https://cdn.example.com/signed/photo.png"}
+  ]
+}
+```
+
+ChatGPT's native file inputs are declared through `openai/fileParams`. Ask ChatGPT to pass the uploaded or generated file in `attachments` when it can expose that file to the tool. It supplies `download_url`, `file_id`, and optionally `file_name` and `mime_type`. Attachments are saved under `assets/`. Supply `attachmentPaths` in attachment order to choose exact paths. A bare file ID, a conversation reference, or a `sandbox:` link requires ChatGPT to supply a downloadable URL first. [ChatGPT native file arguments](https://developers.openai.com/plugins/reference#define-file-inputs)
+
+The limits are 25 MiB per file, 100 MiB of decoded output across the deployment, and 256 files including attachments. Downloads use public addresses and standard HTTP(S) ports. QuickHost rechecks redirects against network restrictions, applies a 25-second file deadline and 90-second deployment deadline, and reports failures by deployment path. The current revision stays live until the replacement is complete and validated.
+
+The MCP JSON envelope allows up to 136 MiB for authenticated deploy callers. Signed URLs usually need only a small JSON body. If using larger inline Base64 payloads behind Nginx Proxy Manager, set `client_max_body_size 136m;` on the management proxy host. For slow transfers, allow at least 100 seconds for upstream responses. Dashboard and CLI ZIP upload limits are separate.
+
+### Enable the backend and SQLite
+
+Include a root `api.js` and set `"storage": true` in the MCP call to enable SQLite. This also enables the JavaScript backend unless you explicitly set `"backend": false`, which conflicts with storage. Set `"backend": true` on its own for handlers without SQLite. An `app.json` manifest can also set both flags. Explicit tool arguments take precedence.
+
+```json
+{
+  "slug": "notes",
+  "storage": true,
+  "files": [
+    {"path": "index.html", "content": "<h1>Notes</h1>"},
+    {"path": "api.js", "content": "export default { 'GET /status': ({db}) => db.query('SELECT 1 AS ready') };"}
+  ]
+}
+```
+
+Redeployments retain the existing SQLite setting when both the call and the manifest omit it. Turning off storage disables access while retaining the database files. Keep `api.js` in the redeployment if storage stays enabled. Check `backendEnabled` and `storageEnabled` in the tool response before reporting success.
+
+Use the dashboard for password sharing, deleting apps, managing tokens, and viewing logs. Refresh the QuickHost plugin in ChatGPT after updating the server to load the new tool schemas.
 
 Roles apply to the QuickHost instance. Give the deploy role only to users who should be allowed to replace deployments on that instance. Keycloak access tokens authorize MCP calls. The QuickHost dashboard and private application URLs continue using their existing administrator sign-in.

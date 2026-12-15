@@ -108,15 +108,19 @@ export class Store {
     }
   }
 
-  async stage(data: Buffer, hint: string) {
+  stage(data: Buffer, hint: string) {
+    return this.stageTree(hint, root => unpack(data, root));
+  }
+
+  async stageTree(hint: string, build: (root: string) => Promise<{root: string; folder?: string}>) {
     this.cleanBundles();
     if (this.extracting >= 2 || readdirSync(this.bundles).length >= 16) {
       throw new Problem(429, 'bundle_capacity', 'Staged bundle capacity is full. Deploy one or wait for expiry.');
     }
-    this.extracting++;
     const upload = mkdtempSync(join(this.bundles, 'upload-'));
+    this.extracting++;
     try {
-      const extracted = await unpack(data, upload);
+      const extracted = await build(upload);
       if (!isFile(join(extracted.root, 'index.html'))) throw invalid('The bundle needs a root index.html.');
       const settings = manifest(extracted.root, extracted.folder || hint);
       const id = randomUUID();
@@ -155,7 +159,8 @@ export class Store {
     });
   }
 
-  async deploy(slug: string, payload: Record<string, unknown>, runtime: Runtime, create: boolean) {
+  async deploy(slug: string, payload: Record<string, unknown>, runtime: Runtime, create: boolean,
+    preserveStorage = false) {
     const bundle = payload.bundle;
     if (typeof bundle !== 'string' || !/^[0-9a-f-]{36}$/.test(bundle)) throw invalid('Supply a valid staged bundle ID.');
     const raw = object(payload.config ?? {});
@@ -172,7 +177,8 @@ export class Store {
       renameSync(staged, tree);
       let moved = false;
       try {
-        const base = manifest(tree, typeof raw.name === 'string' ? raw.name : slug);
+        const base = manifest(tree, typeof raw.name === 'string' ? raw.name : slug,
+          preserveStorage && Boolean(previous?.storage));
         const settings = await this.settings(raw, {...base, slug,
           visibility: previous?.visibility ?? base.visibility, enabled: previous?.enabled ?? base.enabled}, previous);
         validateTree(tree, settings);

@@ -14,6 +14,7 @@ import {mime, passwordPage, RateLimits, serveFile} from './hosting.ts';
 import {Runtime} from './runtime.ts';
 import {Store} from './store.ts';
 import {createMcp} from './mcp.ts';
+import {MCP_BODY_LIMIT} from './mcp-files.ts';
 import {MCP_PATH, RESOURCE_METADATA_PATH} from './mcp-auth.ts';
 import type {McpOAuthOptions} from './mcp-auth.ts';
 import type {App} from './store.ts';
@@ -34,6 +35,7 @@ export interface Options {
   proxy?: string[];
   logger?: boolean;
   mcp?: McpOAuthOptions;
+  mcpDownload?: Parameters<typeof createMcp>[6];
 }
 
 function number(value: string | undefined, fallback: number, min: number, max: number) {
@@ -108,7 +110,7 @@ export async function createServer(options: Options) {
     backendEnabled: record.backend, storageEnabled: record.storage,
     databaseBytes: store.dbBytes(record.slug), databaseLimit: MAX_DATABASE,
   });
-  const mcp = options.mcp ? createMcp(options.mcp, url(), store, runtime, present) : undefined;
+  const mcp = options.mcp ? createMcp(options.mcp, url(), store, runtime, present, MAX_BODY, options.mcpDownload) : undefined;
   const scope = (record: App) => `${record.slug}:${record.shareEpoch}`;
   const client = (req: FastifyRequest) => {
     const ip = req.raw.socket.remoteAddress ?? req.ip;
@@ -185,7 +187,7 @@ export async function createServer(options: Options) {
     }
     if (mcp && [MCP_PATH, RESOURCE_METADATA_PATH, RESOURCE_METADATA_PATH + MCP_PATH].includes(path)) {
       limits.demand('mcp:' + client(req), 120, 60);
-      return mcp(req, reply, path);
+      return mcp.handle(req, reply, path);
     }
     limits.demand('management:' + client(req), 160, 60);
     if (path === '/api/v1/session') {
@@ -394,6 +396,10 @@ export async function createServer(options: Options) {
     const {path, params} = target(req);
     return slug ? hosted(req, reply, slug, path, params) : management(req, reply, path, params);
   }
+  if (mcp) app.post(MCP_PATH, {
+    bodyLimit: MCP_BODY_LIMIT,
+    preParsing: (req, reply, payload) => mcp.prepareBody(req, reply, payload, !host(req)),
+  }, route);
   app.all('/', route);
   app.all('/*', route);
   app.addHook('onClose', async () => { runtime.close(); store.db.close(); });

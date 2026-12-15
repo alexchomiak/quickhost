@@ -107,8 +107,9 @@ export function isFile(path: string): boolean {
   return lstatSync(path, {throwIfNoEntry: false})?.isFile() ?? false;
 }
 
-export function manifest(root: string, hint: string): Config {
+export function manifest(root: string, hint: string, defaultStorage = false): Config {
   const base = defaults(hint);
+  base.storage = defaultStorage;
   base.backend = isFile(join(root, 'api.js'));
   const path = join(root, 'app.json');
   if (!existsSync(path)) return base;

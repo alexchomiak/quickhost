@@ -3,19 +3,15 @@ import {WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/sd
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import type {FastifyReply, FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import yazl from 'yazl';
-import {checkSlug, invalid, Problem, safePath} from '../../packages/shared/bundle.ts';
+import {Transform} from 'node:stream';
+import {createAssetDownloader} from './asset-download.ts';
+import {buildDeploymentTree, deploymentFiles, deploymentInputs} from './mcp-files.ts';
+import {checkSlug, Problem} from '../../packages/shared/bundle.ts';
 import {createMcpOAuth, DEPLOY_SCOPE, MCP_PATH, READ_SCOPE, RESOURCE_METADATA_PATH} from './mcp-auth.ts';
 import type {Access, McpOAuthOptions, McpScope} from './mcp-auth.ts';
 import type {Runtime} from './runtime.ts';
 import type {App, Store} from './store.ts';
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
-const filesSchema = z.array(z.strictObject({
-  path: z.string().min(1).max(512).describe('Relative path in the deployed application, such as index.html or assets/main.js.'),
-  content: z.string().max(90000).describe('UTF-8 file text, or standard base64 when encoding is base64.'),
-  encoding: z.enum(['utf8', 'base64']).optional(),
-})).min(1).max(32).describe('Complete build output with a root index.html. Maximum 32 files and 64 KiB decoded.');
 const slugSchema = z.string().min(1).max(63).describe('QuickHost app slug, such as a-birthday-party.');
 const readAnnotations = {readOnlyHint: true, destructiveHint: false, openWorldHint: false};
 const deployAnnotations = {readOnlyHint: false, destructiveHint: false, openWorldHint: true};
@@ -34,32 +30,42 @@ function success(result: Record<string, unknown>): CallToolResult {
   return {content: [{type: 'text', text: JSON.stringify(result)}], structuredContent: result};
 }
 
-async function archive(files: z.infer<typeof filesSchema>) {
-  const entries = new Map<string, Buffer>();
-  let bytes = 0;
-  for (const {path, content, encoding} of files) {
-    safePath(path, path !== 'api.js' && path !== 'app.json');
-    const key = path.normalize('NFC').toLowerCase();
-    if (entries.has(key)) throw invalid('File paths must be unique.');
-    const data = Buffer.from(content, encoding ?? 'utf8');
-    if (encoding === 'base64' && data.toString('base64') !== content) throw invalid('Use standard padded base64 for binary files.');
-    bytes += data.length;
-    if (bytes > MAX_FILE_BYTES) throw invalid('Use the QuickHost CLI for deployments above 64 KiB.');
-    entries.set(key, data);
-  }
-  if (!files.some(file => file.path === 'index.html')) throw invalid('Include a root index.html.');
-  const zip = new yazl.ZipFile();
-  for (const file of files) zip.addBuffer(entries.get(file.path.normalize('NFC').toLowerCase())!, file.path);
-  zip.end();
-  const chunks: Buffer[] = [];
-  for await (const chunk of zip.outputStream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  return Buffer.concat(chunks);
-}
-
 export function createMcp(options: McpOAuthOptions, origin: string, store: Store, runtime: Runtime,
-  present: (app: App) => Record<string, unknown>) {
+  present: (app: App) => Record<string, unknown>, smallBodyLimit: number,
+  download = createAssetDownloader([new URL(origin).hostname, new URL(options.issuer).hostname])) {
   if (!origin.startsWith('https://')) throw new Error('QuickHost MCP requires an HTTPS management origin.');
   const oauth = createMcpOAuth(options, origin);
+  const verified = new WeakMap<FastifyRequest, Access>();
+  let largeRequest = false;
+
+  async function prepareBody(req: FastifyRequest, reply: FastifyReply, payload: NodeJS.ReadableStream, management: boolean) {
+    const length = req.headers['content-length'];
+    if (length !== undefined && Number(length) <= smallBodyLimit) return payload;
+    const sameOrigin = !req.headers.origin || ['https://chatgpt.com', origin].includes(req.headers.origin);
+    if (management && sameOrigin && req.headers.authorization) {
+      const access = await oauth.access(req.headers.authorization);
+      verified.set(req, access);
+      if (access.status === 'authenticated' && access.scopes.has(DEPLOY_SCOPE) && access.roles.has(DEPLOY_SCOPE)) {
+        if (largeRequest) throw new Problem(429, 'mcp_busy', 'Another large MCP request is in progress. Retry shortly.');
+        largeRequest = true;
+        let released = false;
+        const release = () => { if (!released) { largeRequest = false; released = true; } };
+        reply.raw.once('close', release);
+        reply.raw.once('finish', release);
+        return payload;
+      }
+    }
+    const error = () => new Problem(413, 'mcp_body_limit', 'Large MCP requests require the QuickHost deployment role and scope.');
+    if (length !== undefined) throw error();
+    const limited = Object.assign(new Transform({
+      transform(chunk: Buffer, _encoding, done) {
+        limited.receivedEncodedLength += chunk.length;
+        done(limited.receivedEncodedLength > smallBodyLimit ? error() : null, chunk);
+      },
+    }), {receivedEncodedLength: 0});
+    payload.once('error', (err: Error) => limited.destroy(err));
+    return payload.pipe(limited);
+  }
 
   function authorized(access: Access, scope: McpScope, run: () => Record<string, unknown> | Promise<Record<string, unknown>>) {
     return async (): Promise<CallToolResult> => {
@@ -81,7 +87,7 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
     };
   }
 
-  function serverFor(access: Access) {
+  function serverFor(access: Access, cancelled: AbortSignal) {
     const server = new McpServer({name: 'QuickHost', version: '0.1.0'});
     server.registerTool('list_apps', {
       title: 'List QuickHost apps',
@@ -99,18 +105,19 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
     }, ({slug}) => authorized(access, READ_SCOPE, () => summary(store.require(checkSlug(slug))))());
     server.registerTool('deploy_app', {
       title: 'Deploy a new app',
-      description: 'Deploy a new QuickHost app from complete, built files. New apps are private by default. Set public visibility only when the user asks to publish.',
-      inputSchema: {slug: slugSchema, files: filesSchema, name: z.string().min(1).max(100).optional(),
+      description: 'Deploy a new app from complete build output. Use sourceUrl for downloadable files and signed asset URLs, or attachments for native ChatGPT files saved under assets/. Preserves binary bytes. Maximum 25 MiB per file, 100 MiB total, and 256 files. Set storage:true with api.js to enable persistent SQLite. New apps are private unless the user asks to publish.',
+      inputSchema: {slug: slugSchema, ...deploymentInputs, name: z.string().min(1).max(100).optional(),
         visibility: z.enum(['private', 'public']).optional()},
-      annotations: deployAnnotations, _meta: security(DEPLOY_SCOPE),
-    }, ({slug, files, name, visibility}) => authorized(access, DEPLOY_SCOPE,
-      () => deploy(slug, files, true, {visibility: visibility ?? 'private', ...(name ? {name} : {})}))());
+      annotations: deployAnnotations, _meta: {...security(DEPLOY_SCOPE), 'openai/fileParams': ['attachments']},
+    }, ({slug, name, visibility, ...input}) => authorized(access, DEPLOY_SCOPE,
+      () => deploy(slug, input, true, {visibility: visibility ?? 'private', ...(name ? {name} : {})}, cancelled))());
     server.registerTool('redeploy_app', {
       title: 'Replace an app deployment',
-      description: 'Replace an existing app with a complete set of built files. Omitted files are removed from the active revision. App visibility and SQLite data are preserved.',
-      inputSchema: {slug: slugSchema, files: filesSchema},
-      annotations: {...deployAnnotations, destructiveHint: true}, _meta: security(DEPLOY_SCOPE),
-    }, ({slug, files}) => authorized(access, DEPLOY_SCOPE, () => deploy(slug, files, false, {}))());
+      description: 'Replace a deployment with complete build output, including any signed sourceUrl assets or native ChatGPT attachments. Maximum 25 MiB per file, 100 MiB total, and 256 files. A failed download leaves the active revision intact. Omitted files are removed on success. Set storage:true with api.js to enable SQLite. Visibility and SQLite data are preserved.',
+      inputSchema: {slug: slugSchema, ...deploymentInputs},
+      annotations: {...deployAnnotations, destructiveHint: true},
+      _meta: {...security(DEPLOY_SCOPE), 'openai/fileParams': ['attachments']},
+    }, ({slug, ...input}) => authorized(access, DEPLOY_SCOPE, () => deploy(slug, input, false, {}, cancelled))());
     return server;
   }
 
@@ -119,18 +126,28 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
     return {slug, name, url, status, revision, visibility, deployed, backendEnabled, storageEnabled};
   }
 
-  async function deploy(value: string, files: z.infer<typeof filesSchema>, create: boolean, config: Record<string, unknown>) {
+  async function deploy(value: string, input: Parameters<typeof deploymentFiles>[0], create: boolean,
+    config: Record<string, unknown>, cancelled: AbortSignal) {
     const slug = checkSlug(value);
-    const bundle = await store.stage(await archive(files), slug);
+    const files = deploymentFiles(input);
+    const backend = input.backend ?? (input.storage === true ? true : undefined);
+    const storage = input.storage ?? (backend === false ? false : undefined);
+    const settings = {...config, ...(backend !== undefined ? {backend} : {}), ...(storage !== undefined ? {storage} : {})};
+    const signal = AbortSignal.any([cancelled, AbortSignal.timeout(90_000)]);
+    const bundle = await store.stageTree(slug, async root => {
+      await buildDeploymentTree(root, files, download, signal);
+      return {root};
+    });
     try {
-      const app = await store.deploy(slug, {bundle: bundle.bundle, config}, runtime, create);
+      signal.throwIfAborted();
+      const app = await store.deploy(slug, {bundle: bundle.bundle, config: settings}, runtime, create, true);
       return summary(app);
     } finally {
       store.discardBundle(bundle.bundle);
     }
   }
 
-  return async (req: FastifyRequest, reply: FastifyReply, path: string) => {
+  async function handle(req: FastifyRequest, reply: FastifyReply, path: string) {
     if (path === RESOURCE_METADATA_PATH || path === RESOURCE_METADATA_PATH + MCP_PATH) {
       if (req.method === 'GET' || req.method === 'HEAD') return reply.send(oauth.discover);
       return reply.code(405).header('Allow', 'GET, HEAD').send();
@@ -139,12 +156,15 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
       return reply.code(403).send({error: 'origin_forbidden'});
     }
     if (req.method !== 'POST') return reply.code(405).header('Allow', 'POST').send();
-    const access = await oauth.access(req.headers.authorization);
+    const access = verified.get(req) ?? await oauth.access(req.headers.authorization);
     if (access.status === 'invalid') {
       return reply.code(401).header('WWW-Authenticate',
         oauth.challenge(READ_SCOPE, 'invalid_token', 'Sign in with Keycloak to continue')).send({error: 'invalid_token'});
     }
     if (access.status === 'unavailable') return reply.code(503).send({error: 'oauth_unavailable'});
+    if (access.status === 'authenticated' && access.scopes.has(DEPLOY_SCOPE) && access.roles.has(DEPLOY_SCOPE)) {
+      req.raw.socket.setTimeout?.(100_000);
+    }
 
     const headers = new Headers();
     for (const name of ['accept', 'content-type', 'mcp-protocol-version', 'mcp-session-id']) {
@@ -155,7 +175,10 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, enableJsonResponse: true,
     });
-    const server = serverFor(access);
+    const lifecycle = new AbortController();
+    const disconnect = () => lifecycle.abort();
+    reply.raw.once('close', disconnect);
+    const server = serverFor(access, lifecycle.signal);
     try {
       await server.connect(transport);
       const response = await transport.handleRequest(request, {parsedBody: req.body});
@@ -163,7 +186,9 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
       const content = response.body ? await response.text() : undefined;
       return reply.code(response.status).send(content);
     } finally {
+      reply.raw.removeListener('close', disconnect);
       await server.close();
     }
-  };
+  }
+  return {handle, prepareBody};
 }
