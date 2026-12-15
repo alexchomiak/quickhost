@@ -128,6 +128,11 @@ export class Store {
     }
   }
 
+  discardBundle(bundle: string) {
+    if (!/^[0-9a-f-]{36}$/.test(bundle)) throw invalid('Supply a valid staged bundle ID.');
+    rmSync(join(this.bundles, bundle), {recursive: true, force: true});
+  }
+
   private async settings(raw: Record<string, unknown>, base: Config, previous?: App) {
     const result = config(raw, base);
     if (result.storage && !result.backend) throw invalid('Enable the backend before enabling SQLite storage.');

@@ -55,6 +55,10 @@ Start with `docker compose up --build -d`. Verify `https://host.chom.es/healthz`
 
 The server supports `QUICKHOST_ADMIN_PASSWORD_FILE` as an alternative to the environment variable. Pass that variable and mount the file when using a custom Compose file or an Unraid template.
 
+## Connect to ChatGPT
+
+QuickHost can expose an MCP endpoint for listing apps, checking deployment status, deploying new apps, and redeploying existing ones. See [Connect QuickHost to ChatGPT with Keycloak](docs/mcp.md) for the OAuth client, roles, and container settings.
+
 ## Host an application
 
 The deployed directory needs an `index.html` at its root. Include any generated JavaScript, CSS, images, fonts, or other assets. HTML nested at `guide/index.html` is served at `/guide/`. Use relative URLs for local assets and `/api/...` for same-origin backend requests. Frontend routers that rely on history paths need matching output files or hash routing.

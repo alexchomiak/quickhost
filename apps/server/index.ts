@@ -13,6 +13,9 @@ import {listFiles, sourceZip} from './archive.ts';
 import {mime, passwordPage, RateLimits, serveFile} from './hosting.ts';
 import {Runtime} from './runtime.ts';
 import {Store} from './store.ts';
+import {createMcp} from './mcp.ts';
+import {MCP_PATH, RESOURCE_METADATA_PATH} from './mcp-auth.ts';
+import type {McpOAuthOptions} from './mcp-auth.ts';
 import type {App} from './store.ts';
 
 const MAX_BODY = 128 * 1024;
@@ -30,6 +33,7 @@ export interface Options {
   cacheTtl?: number;
   proxy?: string[];
   logger?: boolean;
+  mcp?: McpOAuthOptions;
 }
 
 function number(value: string | undefined, fallback: number, min: number, max: number) {
@@ -104,6 +108,7 @@ export async function createServer(options: Options) {
     backendEnabled: record.backend, storageEnabled: record.storage,
     databaseBytes: store.dbBytes(record.slug), databaseLimit: MAX_DATABASE,
   });
+  const mcp = options.mcp ? createMcp(options.mcp, url(), store, runtime, present) : undefined;
   const scope = (record: App) => `${record.slug}:${record.shareEpoch}`;
   const client = (req: FastifyRequest) => {
     const ip = req.raw.socket.remoteAddress ?? req.ip;
@@ -177,6 +182,10 @@ export async function createServer(options: Options) {
     if (path === '/healthz' && safe(req)) {
       store.db.prepare('SELECT 1').get();
       return {status: 'ok'};
+    }
+    if (mcp && [MCP_PATH, RESOURCE_METADATA_PATH, RESOURCE_METADATA_PATH + MCP_PATH].includes(path)) {
+      limits.demand('mcp:' + client(req), 120, 60);
+      return mcp(req, reply, path);
     }
     limits.demand('management:' + client(req), 160, 60);
     if (path === '/api/v1/session') {
@@ -399,7 +408,10 @@ async function main() {
   const port = number(process.env.QUICKHOST_PORT, 8080, 1, 65535);
   const passwordFile = process.env.QUICKHOST_ADMIN_PASSWORD_FILE;
   const password = passwordFile ? readFileSync(passwordFile, 'utf8').trimEnd() : process.env.QUICKHOST_ADMIN_PASSWORD ?? '';
+  const issuer = process.env.QUICKHOST_MCP_KEYCLOAK_ISSUER;
   const app = await createServer({domain, scheme, password,
+    mcp: issuer ? {issuer, clientId: process.env.QUICKHOST_MCP_KEYCLOAK_CLIENT_ID || 'quickhost-chatgpt',
+      roleClientId: process.env.QUICKHOST_MCP_KEYCLOAK_ROLE_CLIENT_ID || 'quickhost-mcp'} : undefined,
     publicPort: number(process.env.QUICKHOST_PUBLIC_PORT || undefined, scheme === 'http' ? port : 443, 1, 65535),
     data: process.env.QUICKHOST_DATA ?? './data', worker: process.env.QUICKHOST_WORKER ?? './build/quickhost-worker',
     cacheSize: number(process.env.QUICKHOST_CACHE_SIZE, 16, 1, 128),
