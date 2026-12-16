@@ -2,6 +2,8 @@
 
 QuickHost hosts small, prebuilt web apps from a single container. Drop in a folder or ZIP, or deploy it with the CLI. Each app gets its own hostname and can optionally expose JavaScript handlers backed by its own SQLite database.
 
+For SQLite-enabled apps, the dashboard’s **Database** tab lists tables and lets administrators browse, add, edit, and delete rows. The SQL console runs read-only queries against the selected app’s database.
+
 The management server uses Node.js, Fastify, and SQLite. The dashboard uses React, TypeScript, and Vite. QuickJS executes uploaded backend modules in a sandboxed child process.
 
 ## Start locally with Docker Compose

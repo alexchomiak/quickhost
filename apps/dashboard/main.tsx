@@ -3,6 +3,8 @@ import type {FormEvent, ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {zipSync} from 'fflate';
 import type {Config} from '../../packages/shared/bundle.ts';
+import {DatabaseExplorer} from './database.tsx';
+import {api, Dialog, ErrorText, useAction} from './ui.tsx';
 import './styles.css';
 
 type App = Config & {url: string; status: string; created: string; deployed: string | null;
@@ -11,10 +13,10 @@ type Log = {timestamp: string; event: string; detail: unknown};
 type AppFile = {path: string; bytes: number};
 type Token = {id: string; name: string; created: number};
 type Bundle = {bundle: string; config: Config};
-type Section = 'Overview' | 'Configuration' | 'Files' | 'Backend logs' | 'Sharing';
+type Section = 'Overview' | 'Configuration' | 'Files' | 'Backend logs' | 'Database' | 'Sharing';
 type Modal = {kind: 'deploy'; app?: App} | {kind: 'draft'} | {kind: 'delete'; app: App};
 
-const sections: Section[] = ['Overview', 'Configuration', 'Files', 'Backend logs', 'Sharing'];
+const sections: Section[] = ['Overview', 'Configuration', 'Files', 'Backend logs', 'Database', 'Sharing'];
 const ignored = new Set(['node_modules', '__MACOSX']);
 const skip = (name: string) => name.startsWith('.') || ignored.has(name);
 const displayDate = (value: string | number | null) => value ? new Date(value).toLocaleString() : '—';
@@ -23,16 +25,6 @@ const bytes = (size: number) => size >= 1048576 ? `${(size / 1048576).toFixed(1)
   : size >= 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${size} B`;
 const appRoute = (app: App) => '/api/v1/apps/' + app.slug;
 const slugify = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 63).replace(/-$/, '');
-
-async function api<T>(route: string, method = 'GET', payload?: unknown): Promise<T> {
-  const archive = payload instanceof Blob;
-  const response = await fetch('/api/v1' + route, {method, credentials: 'same-origin',
-    headers: payload === undefined ? undefined : {'Content-Type': archive ? 'application/zip' : 'application/json'},
-    body: payload === undefined ? undefined : archive ? payload : JSON.stringify(payload)});
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error?.message ?? `QuickHost returned ${response.status}.`);
-  return result as T;
-}
 
 function value(form: HTMLFormElement, name: string): string {
   return String(new FormData(form).get(name) ?? '').trim();
@@ -50,22 +42,6 @@ function AppIcon({app}: {app: App}) {
     return <img className="app-icon" src={appRoute(app) + '/icon'} alt="" onError={() => setFailed(true)} />;
   }
   return <span className="app-icon" aria-hidden="true">{app.name.slice(0, 2).toUpperCase()}</span>;
-}
-
-function ErrorText({message}: {message: string}) {
-  return message ? <p className="form-error" role="alert">{message}</p> : null;
-}
-
-function useAction() {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  async function run(task: () => Promise<unknown>) {
-    setBusy(true);
-    setError('');
-    try { await task(); } catch (error) { setError((error as Error).message); }
-    finally { setBusy(false); }
-  }
-  return {busy, error, run};
 }
 
 function Login({done}: {done: () => void}) {
@@ -196,7 +172,7 @@ function Detail({app, navigate, modal, update, copy}: {app: App; navigate: (path
         <button className="primary" onClick={() => modal({kind: 'deploy', app})}>{app.revision ? 'Redeploy' : 'Deploy application'}</button>
       </div>
     </header>
-    <nav className="tabs" aria-label="Application sections">{sections.map(item =>
+    <nav className="tabs" aria-label="Application sections">{sections.filter(item => item !== 'Database' || app.storage).map(item =>
       <button key={item} aria-pressed={section === item} onClick={() => setSection(item)}>{item}</button>)}</nav>
     <ErrorText message={action.error || dataError} />
     {section === 'Overview' && <div className="sections">
@@ -228,6 +204,7 @@ function Detail({app, navigate, modal, update, copy}: {app: App; navigate: (path
         <tbody>{files.map(file => <tr key={file.path}><td className="file-name mono">{file.path}</td><td>{bytes(file.bytes)}</td></tr>)}</tbody>
       </table></div> : <div className="empty">No files available.</div>}
     </section>}
+    {section === 'Database' && app.storage && <DatabaseExplorer key={app.revision} slug={app.slug} />}
     {section === 'Backend logs' && <section className="panel">
       <div className="list-head"><h2>Recent events</h2><button onClick={() => void load()}>Refresh</button></div>
       {logs.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Details</th></tr></thead>
@@ -274,15 +251,6 @@ function Tokens({copy}: {copy: (text: string) => void}) {
           if (window.confirm(`Revoke ${token.name}?`)) { await api('/tokens/' + token.id, 'DELETE'); setSecret(''); await fetchTokens(); }
         })}>Revoke</button></td></tr>)}</tbody></table></div> : <div className="empty">No API tokens.</div>}
   </section></>;
-}
-
-function Dialog({title, close, children}: {title: string; close: () => void; children: ReactNode}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} aria-label={title} onCancel={event => { event.preventDefault(); close(); }}>
-    <header className="dialog-head"><h2>{title}</h2><button type="button" className="icon-button" onClick={close} aria-label="Close dialog">×</button></header>
-    <div className="dialog-body">{children}</div>
-  </dialog>;
 }
 
 type LocalFile = {path: string; file: File};

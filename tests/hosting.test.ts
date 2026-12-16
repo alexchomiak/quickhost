@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import yazl from 'yazl';
@@ -122,6 +123,77 @@ test('password and private modes gate assets and APIs, and grant tokens are sing
     'Shared content');
 });
 
+test('database explorer browses, queries and edits app data through the administrator dashboard', async t => {
+  const data = mkdtempSync(join(tmpdir(), 'quickhost-db-explorer-'));
+  const server = await createServer(options(data));
+  t.after(async () => { await server.close(); rmSync(data, {recursive: true, force: true}); });
+  const {session, authorization} = await authenticate(server);
+  for (const [slug, storage] of [['entries', true], ['uninitialized', true], ['static-app', false]] as const) {
+    const result = await server.inject({method: 'POST', url: '/api/v1/apps', headers: {host: management, authorization},
+      payload: {slug, backend: storage, storage}});
+    assert.equal(result.statusCode, 201, result.body);
+  }
+  const db = new DatabaseSync(join(data, 'databases', 'entries.sqlite'));
+  try {
+    db.exec(`
+      CREATE TABLE guests (name TEXT NOT NULL UNIQUE, note TEXT DEFAULT 'pending', photo BLOB);
+      CREATE TABLE "odd""table" ("key" TEXT, group_id INT, note TEXT, PRIMARY KEY ("key", group_id)) WITHOUT ROWID;
+      INSERT INTO "odd""table" VALUES ('a', 1, 'original'), ('a', 2, 'neighbor');
+      WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 55)
+        INSERT INTO guests(name) SELECT 'Guest ' || x FROM n;
+      UPDATE guests SET photo = x'00FF' WHERE rowid = 1;
+    `);
+  } finally {
+    db.close();
+  }
+  const request = (payload: object, slug = 'entries', headers: Record<string, string> = {host: management, origin, cookie: session}) =>
+    server.inject({method: 'POST', url: `/api/v1/apps/${slug}/database`, headers, payload});
+  const ok = async (payload: object, slug?: string) => {
+    const response = await request(payload, slug);
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  assert.equal((await request({op: 'tables'}, 'entries', {host: management, origin, authorization})).statusCode, 401);
+  assert.equal((await request({op: 'tables'}, 'entries', {host: management, cookie: session})).statusCode, 403);
+  assert.equal((await request({op: 'tables'}, 'static-app')).json().error.code, 'storage_disabled');
+  assert.deepEqual(await ok({op: 'tables'}, 'uninitialized'), {tables: [], nextAfter: null});
+  assert.equal(existsSync(join(data, 'databases', 'uninitialized.sqlite')), false);
+  assert.deepEqual((await ok({op: 'tables'})).tables, ['guests', 'odd"table']);
+  const page = await ok({op: 'rows', table: 'guests'});
+  assert.deepEqual(page.columns.map((column: {name: string}) => column.name), ['name', 'note', 'photo']);
+  assert.equal(page.rows.length, 50);
+  assert.equal(page.nextOffset, 50);
+  const next = await ok({op: 'rows', table: 'guests', offset: page.nextOffset});
+  assert.equal(next.rows.length, 5);
+  assert.equal(next.nextOffset, null);
+  assert.deepEqual(page.rows[0].cells[2], {type: 'blob', bytes: 2, value: 'AP8='});
+
+  const query = await ok({op: 'query', sql: 'SELECT COUNT(*) AS total, 9223372036854775807 AS total FROM guests;'});
+  assert.deepEqual(query.columns, ['total', 'total']);
+  assert.deepEqual(query.rows, [[{type: 'integer', value: '55'}, {type: 'integer', value: '9223372036854775807'}]]);
+  assert.equal((await request({op: 'query', sql: 'UPDATE guests SET note = NULL'})).statusCode, 400);
+  assert.equal((await request({op: 'query', sql: 'SELECT 1; SELECT 2;'})).statusCode, 400);
+
+  const {ref} = page.rows[0];
+  await ok({op: 'update', table: 'guests', ref, values: {note: {type: 'null'}}});
+  const stale = await request({op: 'delete', table: 'guests', ref});
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.equal(stale.json().error.code, 'row_changed');
+  const changed = await ok({op: 'rows', table: 'guests'});
+  assert.deepEqual(changed.rows[0].cells, [page.rows[0].cells[0], null, page.rows[0].cells[2]]);
+  await ok({op: 'delete', table: 'guests', ref: changed.rows[0].ref});
+  await ok({op: 'insert', table: 'guests', values: {name: {type: 'text', value: 'New Guest'}}});
+  const added = await ok({op: 'query', sql: "SELECT note FROM guests WHERE name = 'New Guest'"});
+  assert.deepEqual(added.rows, [[{type: 'text', value: 'pending'}]]);
+  assert.equal((await request({op: 'insert', table: 'guests', values: {name: {type: 'text', value: 'New Guest'}}})).statusCode, 400);
+
+  const table = 'odd"table';
+  const composite = await ok({op: 'rows', table});
+  await ok({op: 'update', table, ref: composite.rows[0].ref, values: {note: {type: 'text', value: 'edited'}}});
+  const updated = await ok({op: 'rows', table});
+  assert.deepEqual(updated.rows.map((row: {cells: {value: string}[]}) => row.cells[2].value), ['edited', 'neighbor']);
+});
+
 const handlers = `
 let invocations = 0;
 export default {
@@ -130,6 +202,7 @@ export default {
     db.transaction([{sql: 'INSERT INTO entries VALUES (?)', params: [body.value]}]);
     return {invocations: ++invocations, values: db.query('SELECT value FROM entries ORDER BY rowid')};
   },
+  'GET /entries': ({db}) => db.query('SELECT value FROM entries ORDER BY rowid'),
   'GET /capabilities': () => ({process: typeof process, require: typeof require, fetch: typeof fetch, std: typeof std}),
   'GET /attach': ({db}) => db.execute("ATTACH DATABASE ':memory:' AS elsewhere"),
   'GET /slow-query': ({db}) => db.query('WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers) SELECT SUM(n) FROM numbers'),
@@ -175,6 +248,16 @@ test('sandbox, cache isolation, bounded execution, database persistence, and sep
     server = await createServer(options(data));
     assert.deepEqual((await run('first', 'increment', {value: 3})).json(),
       {invocations: 1, values: [{value: 1}, {value: 2}, {value: 3}]});
+    const {session} = await authenticate(server);
+    const database = (payload: object) => server.inject({method: 'POST', url: '/api/v1/apps/first/database',
+      headers: {host: management, origin, cookie: session}, payload});
+    const inspected = await database({op: 'rows', table: 'entries'});
+    assert.equal(inspected.statusCode, 200, inspected.body);
+    const edit = await database({op: 'update', table: 'entries', ref: inspected.json().rows[0].ref,
+      values: {value: {type: 'integer', value: '42'}}});
+    assert.equal(edit.statusCode, 200, edit.body);
+    assert.deepEqual((await run('first', 'entries')).json(), [{value: 42}, {value: 2}, {value: 3}]);
+    assert.deepEqual((await run('second', 'entries')).json(), [{value: 7}]);
     const remove = await server.inject({method: 'DELETE', url: '/api/v1/apps/first', headers: {host: management, authorization}});
     assert.equal(remove.json().dataPreserved, true);
     assert.ok(existsSync(join(data, 'databases', 'first.sqlite')));

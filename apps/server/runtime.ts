@@ -86,6 +86,25 @@ class LineProcess {
   }
 }
 
+export async function exploreDatabase(database: string, request: Record<string, unknown>, writable: boolean) {
+  const program = fileURLToPath(new URL('./database-explorer.ts', import.meta.url));
+  const worker = new LineProcess(process.execPath, ['--max-old-space-size=32', '--disable-warning=ExperimentalWarning',
+    program, database, writable ? 'write' : 'read']);
+  try {
+    const response = await worker.exchange(request, performance.now() + 2000);
+    if (!response.ok) throw new Problem(Number(response.status), String(response.code), String(response.message));
+    return response.result;
+  } catch (error) {
+    if (error instanceof Problem && error.status === 504) {
+      throw new Problem(504, 'database_timeout', 'The database operation took too long.');
+    }
+    if (error instanceof Problem) throw error;
+    throw new Problem(503, 'database_unavailable', 'QuickHost could not open the application database.');
+  } finally {
+    worker.stop();
+  }
+}
+
 export class Runtime {
   private executable: string;
   private cacheSize: number;

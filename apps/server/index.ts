@@ -1,6 +1,6 @@
 import Fastify, {LogController} from 'fastify';
 import type {FastifyReply, FastifyRequest} from 'fastify';
-import {createReadStream, createWriteStream, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync} from 'node:fs';
+import {createReadStream, createWriteStream, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync} from 'node:fs';
 import {join, resolve, sep} from 'node:path';
 import {isIP} from 'node:net';
 import {tmpdir} from 'node:os';
@@ -11,7 +11,7 @@ import {backendSource, checkSlug, invalid, isFile, MAX_DATABASE, MAX_UPLOAD, mis
 import {Auth, passwordHash, passwordMatches} from './auth.ts';
 import {listFiles, sourceZip} from './archive.ts';
 import {mime, passwordPage, RateLimits, serveFile} from './hosting.ts';
-import {Runtime} from './runtime.ts';
+import {exploreDatabase, Runtime} from './runtime.ts';
 import {Store} from './store.ts';
 import {createMcp} from './mcp.ts';
 import {MCP_BODY_LIMIT} from './mcp-files.ts';
@@ -146,6 +146,7 @@ export async function createServer(options: Options) {
   app.addContentTypeParser('application/x-www-form-urlencoded', {parseAs: 'string', bodyLimit: 4096},
     (_request, body, done) => done(null, new URLSearchParams(String(body))));
   let uploads = 0;
+  let databaseRequests = 0;
   app.addHook('onRequest', async (req, reply) => {
     const slug = host(req);
     const {path} = target(req);
@@ -211,7 +212,7 @@ export async function createServer(options: Options) {
       }
     }
     if (path.startsWith('/api/v1/')) {
-      checkAuth(req, path.startsWith('/api/v1/tokens'));
+      checkAuth(req, path.startsWith('/api/v1/tokens') || /^\/api\/v1\/apps\/[^/]+\/database$/.test(path));
       return managementApi(req, reply, path.slice(7), params);
     }
     if (path.startsWith('/access/') && method === 'GET') {
@@ -258,10 +259,34 @@ export async function createServer(options: Options) {
       if (safe(req)) return {apps: store.list().map(present)};
       if (method === 'POST') return reply.code(201).send({success: true, ...present(await store.create(object(req.body)))});
     }
-    const match = /^\/apps\/([^/]+)(?:\/(deploy|status|logs|files|source|icon))?$/.exec(path);
+    const match = /^\/apps\/([^/]+)(?:\/(deploy|status|logs|files|source|icon|database))?$/.exec(path);
     if (!match) throw missing('Management API route not found.');
     const slug = checkSlug(match[1]);
     const action = match[2];
+    if (action === 'database') {
+      if (method !== 'POST') throw new Problem(405, 'method_not_allowed', 'Send a database operation by POST.');
+      const request = object(req.body);
+      const op = typeof request.op === 'string' ? request.op : '';
+      const writable = ['insert', 'update', 'delete'].includes(op);
+      if (!writable && !['tables', 'rows', 'query'].includes(op)) throw invalid('Choose a database operation.');
+      if (databaseRequests >= 3) throw new Problem(429, 'database_busy', 'The database explorer is busy. Retry shortly.');
+      databaseRequests++;
+      try {
+        return await store.locked(slug, async () => {
+          const record = store.require(slug);
+          if (!record.storage) throw missing('SQLite storage is disabled for this application.', 'storage_disabled');
+          const path = store.dbPath(slug);
+          const initialized = existsSync(path);
+          if (!initialized && request.op === 'tables') return {tables: [], nextAfter: null};
+          if (!initialized && request.op !== 'query') throw missing('This application has no SQLite tables yet.', 'database_not_initialized');
+          const result = await exploreDatabase(initialized ? path : ':memory:', request, writable);
+          if (writable) store.log(slug, 'database_edit', {operation: request.op, table: request.table});
+          return result;
+        });
+      } finally {
+        databaseRequests--;
+      }
+    }
     if (method === 'POST' && action === 'deploy') {
       return {success: true, ...present(await store.deploy(slug, object(req.body), runtime, false))};
     }

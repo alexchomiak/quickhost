@@ -179,3 +179,37 @@ dialog::backdrop { background: #080a10b8; backdrop-filter: blur(3px); }
     font-size: .74rem; margin-bottom: 2px; }
   .app-table .row-actions { justify-content: flex-start; }
 }
+
+.db-explorer { display: grid; gap: 14px; }
+.db-toolbar, .db-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.db-toolbar button[aria-pressed="true"], .db-tables button[aria-current="true"] {
+  background: #27223c; color: var(--accent-strong); border-color: #494265;
+}
+.db-layout { display: grid; grid-template-columns: minmax(150px, 205px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.db-tables { padding: 12px; min-width: 0; }
+.db-tables h2 { padding: 4px 7px 9px; font-size: .96rem; }
+.db-tables p { padding: 4px 7px; }
+.db-tables ul { list-style: none; padding: 0; margin: 0; max-height: 430px; overflow-y: auto; display: grid; gap: 3px; }
+.db-tables li { min-width: 0; }
+.db-tables li button { width: 100%; justify-content: flex-start; padding-inline: 8px;
+  white-space: normal; text-align: left; overflow-wrap: anywhere; border-color: transparent; background: transparent; }
+.db-content { min-width: 0; }
+.db-content .list-head h2 { overflow-wrap: anywhere; }
+.db-placeholder { border-top: 1px solid var(--border); color: var(--muted); }
+.db-grid { max-height: 560px; overflow: auto; }
+.db-grid thead { position: sticky; top: 0; z-index: 1; background: var(--raised); }
+.db-grid td > span { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-column-type { display: block; font-weight: 450; }
+.db-grid .db-row-actions { text-align: right; }
+.db-foot { padding: 12px 15px; border-top: 1px solid var(--border); }
+.db-notice { margin: 0; padding: 9px 15px; color: var(--success); }
+.db-query textarea { tab-size: 2; }
+.db-edit { max-height: 68vh; overflow-y: auto; padding: 5px; }
+.db-field { display: grid; gap: 7px; min-width: 0; padding: 8px; margin: 0; border: 1px solid var(--border); border-radius: 7px; }
+.db-field legend { padding-inline: 5px; font-size: .85rem; font-weight: 650; overflow-wrap: anywhere; }
+.db-confirm { margin-top: 15px; justify-content: flex-end; }
+@media (max-width: 670px) {
+  .db-layout { grid-template-columns: minmax(0, 1fr); }
+  .db-tables ul { display: flex; overflow: auto; }
+  .db-tables li { min-width: max-content; }
+}
