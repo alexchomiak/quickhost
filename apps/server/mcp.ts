@@ -3,25 +3,29 @@ import {WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/sd
 import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
 import type {FastifyReply, FastifyRequest} from 'fastify';
 import {z} from 'zod';
+import {mkdir} from 'node:fs/promises';
+import {join} from 'node:path';
 import {Transform} from 'node:stream';
 import {createAssetDownloader} from './asset-download.ts';
-import {buildDeploymentTree, deploymentFiles, deploymentInputs} from './mcp-files.ts';
+import {buildDeploymentTree, buildPatchedTree, deploymentFiles, deploymentInputs, patchFiles, patchInputs,
+  readDeploymentFiles, readFileInputs} from './mcp-files.ts';
 import {checkSlug, Problem} from '../../packages/shared/bundle.ts';
-import {createMcpOAuth, DEPLOY_SCOPE, MCP_PATH, READ_SCOPE, RESOURCE_METADATA_PATH} from './mcp-auth.ts';
+import {createMcpOAuth, DEPLOY_SCOPE, FILES_READ_SCOPE, MCP_PATH, READ_SCOPE, RESOURCE_METADATA_PATH} from './mcp-auth.ts';
 import type {Access, McpOAuthOptions, McpScope} from './mcp-auth.ts';
 import type {Runtime} from './runtime.ts';
 import type {App, Store} from './store.ts';
 
 const slugSchema = z.string().min(1).max(63).describe('QuickHost app slug, such as a-birthday-party.');
+const revisionSchema = z.uuid().describe('Deployment revision returned by get_app_files or get_app_status.');
 const readAnnotations = {readOnlyHint: true, destructiveHint: false, openWorldHint: false};
 const deployAnnotations = {readOnlyHint: false, destructiveHint: false, openWorldHint: true};
 const security = (scope: McpScope) => ({securitySchemes: [{type: 'oauth2', scopes: [scope]}]});
 
-function failure(message: string, code: string, challenge?: string): CallToolResult {
+function failure(message: string, code: string, challenge?: string, details?: Record<string, unknown>): CallToolResult {
   return {
     isError: true,
     content: [{type: 'text', text: message}],
-    structuredContent: {error: code, message},
+    structuredContent: {error: code, message, ...details},
     ...(challenge ? {_meta: {'mcp/www_authenticate': [challenge]}} : {}),
   };
 }
@@ -81,7 +85,7 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
       }
       try { return success(await run()); }
       catch (error) {
-        if (error instanceof Problem) return failure(error.message, error.code);
+        if (error instanceof Problem) return failure(error.message, error.code, undefined, error.details);
         return failure('QuickHost could not complete this operation.', 'internal_error');
       }
     };
@@ -118,6 +122,38 @@ export function createMcp(options: McpOAuthOptions, origin: string, store: Store
       annotations: {...deployAnnotations, destructiveHint: true},
       _meta: {...security(DEPLOY_SCOPE), 'openai/fileParams': ['attachments']},
     }, ({slug, ...input}) => authorized(access, DEPLOY_SCOPE, () => deploy(slug, input, false, {}, cancelled))());
+    server.registerTool('get_app_files', {
+      title: 'Read QuickHost deployment files',
+      description: 'List files from the active deployment, or request up to eight paths for bounded UTF-8 contents and binary metadata. List pages hold 50 files. Pass the returned revision with nextAfter as after to continue consistently. Requires the files-read scope and role.',
+      inputSchema: {slug: slugSchema, revision: revisionSchema.optional(), ...readFileInputs},
+      annotations: readAnnotations, _meta: security(FILES_READ_SCOPE),
+    }, ({slug: value, revision, paths, after}) => authorized(access, FILES_READ_SCOPE, () => {
+      const slug = checkSlug(value);
+      return store.locked(slug, async () => {
+        const app = store.requireRevision(slug, revision);
+        return {slug, revision: app.revision, ...await readDeploymentFiles(store.tree(app), paths, after)};
+      });
+    })());
+    server.registerTool('patch_app_files', {
+      title: 'Edit QuickHost deployment files',
+      description: 'Atomically add, replace or remove individual files using the current expectedRevision. Read the current files before retrying a revision conflict. Preserves unlisted files, app settings, backend settings, and SQLite data. Use upsert for UTF-8, Base64, and downloadable sourceUrl files. Use attachments for native ChatGPT files. Up to 256 changes, 25 MiB per added or replaced file, and 100 MiB total output.',
+      inputSchema: z.strictObject({slug: slugSchema, expectedRevision: revisionSchema, ...patchInputs}),
+      annotations: {...deployAnnotations, destructiveHint: true},
+      _meta: {...security(DEPLOY_SCOPE), 'openai/fileParams': ['attachments']},
+    }, ({slug: value, expectedRevision, ...input}) => authorized(access, DEPLOY_SCOPE, () => {
+      const slug = checkSlug(value);
+      const {upsert, remove} = patchFiles(input);
+      store.requireRevision(slug, expectedRevision);
+      const signal = AbortSignal.any([cancelled, AbortSignal.timeout(90_000)]);
+      return store.withWorkspace(async root => {
+        const changesRoot = join(root, 'upserts');
+        await mkdir(changesRoot, {mode: 0o700});
+        await buildDeploymentTree(changesRoot, upsert, download, signal);
+        const {app, changes} = await store.patch(slug, expectedRevision, join(root, 'tree'), runtime, signal,
+          (source, candidate) => buildPatchedTree(source, changesRoot, candidate, remove, signal));
+        return {...summary(app), changed: changes};
+      });
+    })());
     return server;
   }
 

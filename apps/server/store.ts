@@ -113,6 +113,17 @@ export class Store {
   }
 
   async stageTree(hint: string, build: (root: string) => Promise<{root: string; folder?: string}>) {
+    return this.withWorkspace(async upload => {
+      const extracted = await build(upload);
+      if (!isFile(join(extracted.root, 'index.html'))) throw invalid('The bundle needs a root index.html.');
+      const settings = manifest(extracted.root, extracted.folder || hint);
+      const id = randomUUID();
+      renameSync(extracted.root, join(this.bundles, id));
+      return {bundle: id, config: settings, expiresIn: TTL / 1000};
+    });
+  }
+
+  async withWorkspace<T>(operation: (root: string) => Promise<T>): Promise<T> {
     this.cleanBundles();
     if (this.extracting >= 2 || readdirSync(this.bundles).length >= 16) {
       throw new Problem(429, 'bundle_capacity', 'Staged bundle capacity is full. Deploy one or wait for expiry.');
@@ -120,12 +131,7 @@ export class Store {
     const upload = mkdtempSync(join(this.bundles, 'upload-'));
     this.extracting++;
     try {
-      const extracted = await build(upload);
-      if (!isFile(join(extracted.root, 'index.html'))) throw invalid('The bundle needs a root index.html.');
-      const settings = manifest(extracted.root, extracted.folder || hint);
-      const id = randomUUID();
-      renameSync(extracted.root, join(this.bundles, id));
-      return {bundle: id, config: settings, expiresIn: TTL / 1000};
+      return await operation(upload);
     } finally {
       rmSync(upload, {force: true, recursive: true});
       this.extracting--;
@@ -175,41 +181,66 @@ export class Store {
       const claimed = mkdtempSync(join(this.bundles, 'deploy-'));
       const tree = join(claimed, 'tree');
       renameSync(staged, tree);
-      let moved = false;
       try {
         const base = manifest(tree, typeof raw.name === 'string' ? raw.name : slug,
           preserveStorage && Boolean(previous?.storage));
         const settings = await this.settings(raw, {...base, slug,
           visibility: previous?.visibility ?? base.visibility, enabled: previous?.enabled ?? base.enabled}, previous);
-        validateTree(tree, settings);
-        if (settings.backend) await runtime.validate(backendSource(tree));
-        const stamp = new Date().toISOString();
-        const app = {...settings, created: previous?.created ?? stamp, deployed: stamp,
-          revision: randomUUID(), assetBytes: listFiles(tree).reduce((total, file) => total + file.bytes, 0)};
-        const destination = this.tree(app);
-        mkdirSync(join(this.apps, slug), {recursive: true, mode: 0o700});
-        renameSync(tree, destination);
-        try {
-          this.transaction(() => {
-            this.save(app);
-            this.log(slug, 'deploy', {revision: app.revision});
-          });
-        } catch (error) {
-          renameSync(destination, tree);
-          throw error;
-        }
-        moved = true;
-        runtime.invalidate(slug);
-        this.prune(slug, app.revision);
-        return app;
+        return await this.activate(tree, settings, previous?.created, runtime, 'deploy');
       } catch (error) {
         if (previous && error instanceof Problem) this.log(slug, 'deploy_failed', {message: error.message});
         throw error;
       } finally {
-        if (!moved && existsSync(tree)) renameSync(tree, staged);
+        if (existsSync(tree)) renameSync(tree, staged);
         rmSync(claimed, {recursive: true, force: true});
       }
     });
+  }
+
+  requireRevision(slug: string, revision?: string) {
+    const app = this.require(slug);
+    if (!app.revision) throw missing('This application has no deployed files.', 'no_deployment');
+    if (revision !== undefined && revision !== app.revision) {
+      throw new Problem(409, 'revision_conflict', 'The active deployment changed. Read the current files and retry with their revision.',
+        {currentRevision: app.revision});
+    }
+    return app;
+  }
+
+  async patch(slug: string, revision: string, tree: string, runtime: Runtime, signal: AbortSignal,
+    edit: (source: string, candidate: string) => Promise<{upsert: string[]; remove: string[]}>) {
+    return this.locked(slug, async () => {
+      signal.throwIfAborted();
+      const previous = this.requireRevision(slug, revision);
+      const changes = await edit(this.tree(previous), tree);
+      const app = await this.activate(tree, previous, previous.created, runtime, 'patch', changes, signal);
+      return {app, changes};
+    });
+  }
+
+  private async activate(tree: string, settings: Config & Pick<App, 'passwordHash' | 'shareEpoch'>,
+    created: string | undefined, runtime: Runtime, event: string, details: Record<string, unknown> = {}, signal?: AbortSignal) {
+    validateTree(tree, settings);
+    if (settings.backend) await runtime.validate(backendSource(tree));
+    signal?.throwIfAborted();
+    const stamp = new Date().toISOString();
+    const app = {...settings, created: created ?? stamp, deployed: stamp,
+      revision: randomUUID(), assetBytes: listFiles(tree).reduce((total, file) => total + file.bytes, 0)};
+    const destination = this.tree(app);
+    mkdirSync(join(this.apps, app.slug), {recursive: true, mode: 0o700});
+    renameSync(tree, destination);
+    try {
+      this.transaction(() => {
+        this.save(app);
+        this.log(app.slug, event, {revision: app.revision, ...details});
+      });
+    } catch (error) {
+      renameSync(destination, tree);
+      throw error;
+    }
+    runtime.invalidate(app.slug);
+    this.prune(app.slug, app.revision);
+    return app;
   }
 
   async update(slug: string, raw: Record<string, unknown>, runtime: Runtime) {

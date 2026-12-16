@@ -1,8 +1,9 @@
 import {createRemoteJWKSet, customFetch, errors, jwtVerify} from 'jose';
 
 export const READ_SCOPE = 'quickhost.read';
+export const FILES_READ_SCOPE = 'quickhost.files.read';
 export const DEPLOY_SCOPE = 'quickhost.deploy';
-export type McpScope = typeof READ_SCOPE | typeof DEPLOY_SCOPE;
+export type McpScope = typeof READ_SCOPE | typeof DEPLOY_SCOPE | typeof FILES_READ_SCOPE;
 
 export interface McpOAuthOptions {
   issuer: string;
@@ -71,7 +72,7 @@ export function createMcpOAuth(options: McpOAuthOptions, origin: string) {
     discover: {
       resource: audience,
       authorization_servers: [issuer.href],
-      scopes_supported: [READ_SCOPE, DEPLOY_SCOPE],
+      scopes_supported: [READ_SCOPE, DEPLOY_SCOPE, FILES_READ_SCOPE],
       bearer_methods_supported: ['header'],
     },
   };

@@ -15,6 +15,7 @@ const issuer = 'https://sso.example.test/realms/myrealm';
 const roleClientId = 'quickhost-mcp';
 const clientId = 'quickhost-chatgpt';
 const read = 'quickhost.read';
+const filesRead = 'quickhost.files.read';
 const deploy = 'quickhost.deploy';
 const worker = resolve(process.env.QUICKHOST_WORKER ?? 'build/quickhost-worker');
 const config = {domain: host, scheme: 'https' as const, password: 'a test administrator password', worker};
@@ -56,7 +57,7 @@ test('MCP discovery, Keycloak authorization, deployment, and redeployment', asyn
     const discovery = await server.inject({url: path, headers: {host}});
     assert.equal(discovery.statusCode, 200, discovery.body);
     assert.deepEqual(discovery.json(), {
-      resource: origin + '/mcp', authorization_servers: [issuer], scopes_supported: [read, deploy],
+      resource: origin + '/mcp', authorization_servers: [issuer], scopes_supported: [read, deploy, filesRead],
       bearer_methods_supported: ['header'],
     });
   }
@@ -67,15 +68,19 @@ test('MCP discovery, Keycloak authorization, deployment, and redeployment', asyn
   assert.equal(initialize.statusCode, 200, initialize.body);
   assert.equal(initialize.json().result.serverInfo.name, 'QuickHost');
   const list = (await rpc('tools/list')).json().result.tools;
-  assert.deepEqual(list.map((tool: {name: string}) => tool.name), ['list_apps', 'get_app_status', 'deploy_app', 'redeploy_app']);
+  assert.deepEqual(list.map((tool: {name: string}) => tool.name), ['list_apps', 'get_app_status', 'deploy_app', 'redeploy_app',
+    'get_app_files', 'patch_app_files']);
   assert.deepEqual(list[2]._meta.securitySchemes, [{type: 'oauth2', scopes: [deploy]}]);
   assert.equal(list[3].annotations.destructiveHint, true);
-  for (const tool of list.slice(2)) {
+  assert.deepEqual(list[4]._meta.securitySchemes, [{type: 'oauth2', scopes: [filesRead]}]);
+  assert.equal(list[4].annotations.readOnlyHint, true);
+  assert.equal(list[5].annotations.destructiveHint, true);
+  for (const tool of [list[2], list[3], list[5]]) {
     assert.deepEqual(tool._meta['openai/fileParams'], ['attachments']);
     const attachment = tool.inputSchema.properties.attachments.items;
     assert.deepEqual(Object.keys(attachment.properties).sort(), ['download_url', 'file_id', 'file_name', 'mime_type']);
     assert.deepEqual([...attachment.required].sort(), ['download_url', 'file_id']);
-    assert.equal(tool.inputSchema.properties.files.maxItems, 256);
+    assert.equal((tool.inputSchema.properties.files ?? tool.inputSchema.properties.upsert).maxItems, 256);
   }
   assert.equal(keyRequests, 0);
 
@@ -102,6 +107,7 @@ test('MCP discovery, Keycloak authorization, deployment, and redeployment', asyn
   assert.equal((await call('list_apps', {}, forged)).statusCode, 401);
   assert.equal(keyRequests, 1, 'the verifier should cache the realm public key');
   const writer = await token([read, deploy], [read, deploy]);
+  const editor = await token([filesRead, deploy], [filesRead, deploy]);
   const invalidOrigin = await server.inject({method: 'POST', url: '/mcp', headers: {host, origin: 'https://app.' + host},
     payload: {jsonrpc: '2.0', id: 1, method: 'tools/list'}});
   assert.equal(invalidOrigin.statusCode, 403);
@@ -160,7 +166,81 @@ test('MCP discovery, Keycloak authorization, deployment, and redeployment', asyn
   assert.deepEqual((await call('get_app_status', {slug: 'demo'}, reader)).json().result.structuredContent, replacement);
   assert.equal((await server.inject({url: '/api/v1/apps', headers: {host, authorization: 'Bearer ' + writer}})).statusCode, 401);
 
-  await t.test('SQLite is enabled explicitly and remains available after an MCP redeploy',
+  await t.test('Reads and atomically patches the active revision', async () => {
+    const slug = 'editor';
+    const request = {slug, visibility: 'public', files: [...files,
+      {path: 'assets/remove.png', content: 'AQID', encoding: 'base64'},
+      {path: 'credentials.json', content: '{"secret":"protected"}'},
+      {path: 'large.txt', content: 'x'.repeat(129 * 1024)},
+      ...Array.from({length: 50}, (_, i) => ({path: `content/${i}.txt`, content: String(i)})),
+    ]};
+    const result = async (name: string, args: object, bearer = editor) =>
+      (await call(name, {slug, ...args}, bearer)).json().result.structuredContent;
+    const {revision} = await result('deploy_app', request);
+    assert.ok(revision);
+    assert.equal((await result('get_app_files', {}, writer)).error, 'role_required');
+    assert.equal((await result('get_app_files', {}, await token([read], [filesRead]))).error, 'insufficient_scope');
+    assert.equal((await result('patch_app_files', {expectedRevision: revision, remove: ['large.txt']},
+      await token([filesRead], [filesRead]))).error, 'role_required');
+
+    const page = await result('get_app_files', {});
+    assert.equal(page.revision, revision);
+    assert.equal(page.files.length, 50);
+    assert.ok(page.nextAfter);
+    const rest = await result('get_app_files', {revision, after: page.nextAfter});
+    assert.equal(rest.nextAfter, null);
+    assert.equal(new Set([...page.files, ...rest.files].map(file => file.path)).size, 53);
+    const readFiles = await result('get_app_files', {revision, paths: ['index.html', 'assets/remove.png', 'large.txt']});
+    assert.equal(readFiles.files[0].content, files[0].content);
+    assert.equal(readFiles.files[1].bytes, 3);
+    assert.equal(readFiles.files[1].content, undefined);
+    assert.equal(readFiles.files[2].omitted, 'text_limit');
+    assert.equal((await result('get_app_files', {paths: ['credentials.json']})).error, 'asset_not_found');
+    assert.equal((await result('get_app_files', {paths: ['../quickhost.sqlite']})).error, 'invalid_input');
+
+    const patch = (args: object) => result('patch_app_files', {expectedRevision: revision, ...args});
+    const home = () => server.inject({url: '/', headers: {host: slug + '.' + host}});
+    const replacementPage = {path: 'index.html', content: '<h1>Updated invitation</h1>'};
+    for (const invalid of [
+      {},
+      {upsert: [{path: '../escape', content: 'bad'}]},
+      {upsert: [{path: 'app.json', content: '{}'}]},
+      {upsert: [{path: 'INDEX.html', content: 'conflict'}]},
+      {upsert: [{path: 'assets', content: 'directory conflict'}]},
+      {remove: ['index.html']},
+    ]) assert.equal((await patch(invalid)).error, 'invalid_input');
+    assert.equal((await patch({remove: ['content']})).error, 'asset_not_found');
+    const broken = await patch({upsert: [replacementPage,
+      {path: 'assets/fail.png', sourceUrl: 'https://cdn.example.test/expired?secret=hidden'}]});
+    assert.equal(broken.error, 'asset_download_failed');
+    assert.match(broken.message, /assets\/fail\.png/);
+    assert.doesNotMatch(broken.message, /secret=hidden/);
+    assert.equal((await result('get_app_files', {})).revision, revision);
+    assert.equal((await home()).body, files[0].content);
+
+    const [first, second] = await Promise.all([
+      patch({upsert: [replacementPage], remove: ['assets/remove.png'],
+        attachments: [{file_id: 'file_image', download_url: 'https://cdn.example.test/gift', file_name: 'gift.png'}]}),
+      patch({upsert: [{path: 'content/1.txt', content: 'concurrent edit'}]}),
+    ]);
+    const winner = first.error ? second : first;
+    const loser = first.error ? first : second;
+    assert.equal(loser.error, 'revision_conflict');
+    assert.equal(loser.currentRevision, winner.revision);
+    const applied = first.error ? await result('patch_app_files', {expectedRevision: second.revision,
+      upsert: [replacementPage], remove: ['assets/remove.png'],
+      attachments: [{file_id: 'file_image', download_url: 'https://cdn.example.test/gift', file_name: 'gift.png'}]}) : first;
+    assert.deepEqual(applied.changed, {upsert: ['assets/gift.png', 'index.html'], remove: ['assets/remove.png']});
+    assert.equal(applied.visibility, 'public');
+    assert.equal((await home()).body, replacementPage.content);
+    const hostHeader = {host: slug + '.' + host};
+    assert.deepEqual((await server.inject({url: '/assets/gift.png', headers: hostHeader})).rawPayload, binary);
+    assert.equal((await server.inject({url: '/assets/remove.png', headers: hostHeader})).statusCode, 404);
+    assert.equal((await server.inject({url: '/content/49.txt', headers: hostHeader})).body, '49');
+    assert.equal((await result('get_app_files', {revision, paths: ['index.html']})).error, 'revision_conflict');
+  });
+
+  await t.test('SQLite remains available after an MCP redeploy and file patch',
     {skip: !existsSync(worker) ? 'Build the QuickJS worker first.' : false}, async () => {
       const api = {
         path: 'api.js', content: `export default {
@@ -184,6 +264,22 @@ test('MCP discovery, Keycloak authorization, deployment, and redeployment', asyn
       assert.equal(replace.json().result.structuredContent.storageEnabled, true, replace.body);
       const stored = await server.inject({url: '/api/entries', headers: hostHeader});
       assert.deepEqual(stored.json(), [{value: 42}]);
+      const {revision} = replace.json().result.structuredContent;
+      const source = (await call('get_app_files', {slug: 'database', revision, paths: ['api.js']}, editor))
+        .json().result.structuredContent;
+      assert.equal(source.files[0].content, api.content);
+      const patched = await call('patch_app_files', {slug: 'database', expectedRevision: revision,
+        upsert: [{path: 'index.html', content: '<h1>Updated RSVP</h1>'}]}, editor);
+      const updated = patched.json().result.structuredContent;
+      assert.equal(updated.storageEnabled, true, patched.body);
+      assert.equal(updated.backendEnabled, true);
+      assert.notEqual(updated.revision, revision);
+      assert.equal((await server.inject({url: '/', headers: hostHeader})).body, '<h1>Updated RSVP</h1>');
+      assert.deepEqual((await server.inject({url: '/api/entries', headers: hostHeader})).json(), [{value: 42}]);
+      const brokenBackend = await call('patch_app_files', {slug: 'database', expectedRevision: updated.revision,
+        upsert: [{path: 'api.js', content: 'this is not a valid module'}]}, editor);
+      assert.equal(brokenBackend.json().result.isError, true);
+      assert.deepEqual((await server.inject({url: '/api/entries', headers: hostHeader})).json(), [{value: 42}]);
       const disabled = await call('redeploy_app', {slug: 'database', storage: false, files: [...files, api]}, writer);
       assert.equal(disabled.json().result.structuredContent.storageEnabled, false, disabled.body);
     });
